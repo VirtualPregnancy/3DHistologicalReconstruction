@@ -1,3 +1,4 @@
+"""
 '''
 
 this script takes feat, bound and segsection information and rotates them to minimise 
@@ -768,3 +769,587 @@ if __name__ == "__main__":
     cpuNo = 1
 
     align(dataSource, size, cpuNo)
+
+    """
+
+
+
+ '''
+this script takes feat, bound and segsection information and rotates them to minimise 
+the error between slices
+'''
+from matplotlib.pyplot import yscale
+import numpy as np
+import cv2
+from scipy.optimize import minimize
+from glob import glob
+import multiprocessing
+from multiprocessing import Pool
+from copy import deepcopy
+from itertools import repeat
+from PIL import Image
+import os                                   
+import tifffile as tifi                     
+if __name__ != "HelperFunctions.SP_AlignSamples":
+    from Utilities import *
+    from SP_SampleAnnotator import featChangePoint
+else:
+    from HelperFunctions.Utilities import *
+    from HelperFunctions.SP_SampleAnnotator import featChangePoint
+
+# object which contains the reference and target positions between a single matching pair
+
+# NOTE try and covert from dictionaries to Panda DF?
+
+class sampleFeatures:
+    def __init__(self, ref = None, tar = None, fit = None):
+        self.ref = ref
+        self.tar = tar
+        self.fit = fit
+
+    def __repr__(self):
+        return repr((self.ref, self.tar, self.fit))
+
+def align(dataRoot, cpuNo = 1, errorThreshold = 100):       
+    
+    # This function will take the extracted sample tif file at the set resolution and 
+    # translate and rotate them to minimise the error between slices
+    # co-ordinates of the key features on that image for alignment
+    # Inputs:   (dataRoot), 
+    #           (cpuNo), 
+    #           (errorThreshold), 
+
+   
+    derivRoot = os.path.join(dataRoot, "derivative", "boyd-collection", "histology")  
+    specimens = [p for p in glob(os.path.join(derivRoot, "*")) if os.path.isdir(p)]    
+    if not specimens:
+        print("[warn] no specimen folders under derivative/boyd-collection/histology")
+        return
+
+    for specDir in specimens:                                                          
+        dataSegmented   = os.path.join(specDir, "mask-sample") + "/"                   
+        destImgPath     = os.path.join(specDir, "aligned-sample") + "/"               
+        featureInfoPath = os.path.join(specDir, "raw-feature") + "/"                   
+        dirMaker(destImgPath)                                                          
+
+        aligner(dataSegmented, featureInfoPath, destImgPath, cpuNo, errorThreshold)   
+
+def aligner(sampledirs, featureInfoPath, destImgPath, cpuNo = False, errorThreshold = 100):
+
+    '''
+    this function takes all the directories and info and then does the full 
+    rigid alignment and saves where directed:
+    
+        Inputs:\n
+    (smallsamples), the paths of all the images to be processed
+    (segInfo), directory of the features positions found and where to save the 
+        rigid transformations
+    (destImgPath), directory to save the aligned samples
+    (dataSegmented), directory of the images to be processed
+    (saving), boolean whether to save the full resolution info
+    (refImg), optional whether to normalise the colours of the images
+    (cpuNo), number of cores to parallelise processes on
+    (errorThreshold), the average error per feature to accept
+    (fullScale), 
+    (pad), pixels to add around the border of all the images
+    '''
+    
+    # get the baseline samples of the specimen to be processed
+    samples = sorted(glob(sampledirs + "*.png"))            
+    # find the affine transformation necessary to fit the samples
+    # NOTE this has to be sequential because the centre of rotation changes for each image
+    # so the angles of rotation dont add up
+    
+    # if align then shift features
+    shiftFeatures(featureInfoPath, sampledirs, destImgPath, errorThreshold)  
+
+    # get the minimum plate shift
+    maxShape, minShift = getSpecShift(featureInfoPath)      
+
+    if cpuNo == 1:
+        # serial transformation
+        print("--- Transforming downsampled images ---\n")
+        for sample in samples:
+            transformSamples(sample, maxShape, minShift, featureInfoPath, destImgPath, False)
+    else:
+        # parallelise with n cores
+        print("--- Transforming downsampled images ---\n")
+        with Pool(processes=cpuNo) as pool:
+            pool.starmap(transformSamples, zip(samples, repeat(maxShape), repeat(minShift), repeat(featureInfoPath), repeat(destImgPath), repeat(False)))
+
+    print('Alignment complete')
+
+def shiftFeatures(src, imgDir, alignedSamples, errorThreshold = 100):
+
+    '''
+    Function takes the images and translation information and adjusts the images to be aligned and returns the translation vectors used
+        
+        Inputs:   \n
+    (src), the directory of the feature information\n
+    (imgDir), the directory of the images used to transform
+    (alignedSamples), destination directory  \n
+    (errorThreshold), the maximum error value which is tolerated before removing features \n
+    
+        Outputs:  \n
+    (translateAll), the translation information to be applied per image\n
+    (rotateNet), the rotation information to be applied per image
+    '''
+
+    print("--- Shifting features ---")
+
+    # load the identified features
+    featRef = {}
+    featTar = {}
+
+    
+    alignedFeats = os.path.join(os.path.dirname(imgDir), "rigid-feature") + "/"   
+    dirMaker(alignedFeats)
+
+    # get the feature names of the images that are available
+    featNames = sorted(list(set(nameFromPath(glob(imgDir + "*png"), 3))))
+
+    for fr, ft in zip(featNames[:-1], featNames[1:]):
+        # load all the features
+        featRef[fr] = txtToDict(src + fr + ".reffeat", float)                
+        featTar[ft] = txtToDict(src + ft + ".tarfeat", float)
+                    
+    # store the affine transformations
+    translateAll = {}
+    rotateNet = {}
+
+    # initialise the first sample with no transformation
+    translateAll[featNames[0]] = np.array([0, 0])
+    rotateNet[featNames[0]] = [0, 0, 0]
+    featsO = sampleFeatures()
+    sampleObj = sampleFeatures()
+
+    # perform transformations on neighbouring slices and build them up as you go
+    for rF, tF in zip(featRef, featTar):
+
+        # get the features to align
+        featsO = sampleFeatures()
+        featsO.ref = deepcopy(featRef[rF][0])
+        featsO.tar = deepcopy(featTar[tF][0])
+
+        # create the sample object (ie these are the features that are on the same object)
+        try:    sampleObj.ref = deepcopy(featRef[tF][0])
+        except: sampleObj.ref = deepcopy(featTar[tF][0])    # for final match just use the same features
+        sampleObj.tar = deepcopy(featTar[tF][0])
+
+        shapeTar = featTar[tF][1]['shape']
+        shapeRef = featRef[rF][1]['shape']
+
+        if (len(featsO.ref) == 0) or (len(featsO.tar) == 0):
+            featsO.fit = True
+        else:
+            featsO.fit = featTar[tF][1]['fit']
+
+        atmp = 0
+        n = 0
+        featsMod = deepcopy(featsO)
+        translateSum = np.zeros(2).astype(float)
+        
+        print("Shifting " + tF + " features")
+        while featsO.fit is False:
+
+            errN = 1e6
+            errorC = 1e6
+            errCnt = 0  
+            errorStore = np.ones(3) * 1e6
+            translateSum = np.zeros(2).astype(float)
+            featsMod = deepcopy(featsO)
+            refit = False
+            manualFit = False
+
+            while True:        
+
+                errO = errN
+                errorCc = errorC
+
+                # get the translation vector
+                translation, feattmp, _ = translatePoints(featsMod, bestfeatalign = False)
+                translateSum += translation
+
+                # find the optimum rotational adjustment and produce modified feats
+                _, feattmp, errN, centre, MxErrPnt = rotatePoints(feattmp, bestfeatalign = False, plot = False)
+
+                # change in errors between iterations, using two errors
+                errorC = errO - errN
+
+                # store the last n changes in error
+                errorStore = np.insert(errorStore, 0, errN)
+                errorStore = np.delete(errorStore, -1)
+
+                if errorC + errorCc == 0:
+                    errCnt += 1
+
+                if errN == 0:
+                    printProgressBar(np.clip(errorThreshold/errN, 0, 1), 1, "Alignment", length = 20)
+                    featsMod = feattmp
+                    featsO.fit = True
+
+                elif np.round(np.sum(np.diff(errorStore)), 5) <= 0:
+                    if errO < errorThreshold:
+                        printProgressBar(np.clip(errorThreshold/errN, 0, 1), 1, "Alignment", length = 20)
+                        featsO.fit = True
+                        break
+                    else:
+                        if len(featsMod.tar) < 3: 
+                            manualFit = True
+                        refit = True
+                        for m in MxErrPnt:
+                            del featsO.tar[m]
+                            del featsO.ref[m]
+                        printProgressBar(np.clip(errorThreshold/errN, 0, 1), 1, "Alignment", length = 20)
+                        atmp += 1
+                        break
+
+                elif errCnt > 10:
+                    refit = True
+                    break
+
+                featsMod = feattmp
+                    
+            
+            if manualFit:
+
+                print("\n\n!! ---- FITTING PROCEDUCE DID NOT CONVERGE  ---- !!\n\n")
+
+                reffeats, tarfeats = featChangePoint(regionOfPath(src, 2), rF, tF, nopts=8, title = "Select eight features on each image")
+                _, commonFeats = uniqueKeys([reffeats, tarfeats, featRef[rF][0], featTar[tF][0]])
+                same = True
+                for cf in commonFeats:
+                    if (reffeats[cf] != featRef[rF][0][cf]).all() or (tarfeats[cf] != featTar[tF][0][cf]).all():
+                        same = False 
+                        break
+                if same:
+                    break
+
+                featRef[rF][0] = reffeats
+                featTar[tF][0] = tarfeats
+
+                featsO.ref = reffeats
+                featsO.tar = tarfeats
+                atmp = 0
+            
+            elif refit: 
+                continue
+            else:
+                break
+
+        # -------- CREATE THE SINGLE TRANSLATION AND ROTATION FILES --------
+
+        featToMatch = sampleFeatures()
+        featToMatch.ref = deepcopy(featsMod.tar)
+        featToMatch.tar = deepcopy(sampleObj.tar)
+
+        for f in featToMatch.tar:
+            featToMatch.tar[f] -= translateSum
+            
+        translateAll[tF] = translateSum
+
+        rotateSum = 0
+        while abs(errN) > 1e-8:
+            rotationAdjustment, featToMatch, errN, cent, MxErrPnt = rotatePoints(featToMatch, bestfeatalign = False, plot = False, centre = centre)
+            rotateSum += rotationAdjustment
+            n += 1
+        
+        rotateNet[tF] = [rotateSum, centre[0], centre[1]]  
+
+        for fr in sampleObj.ref: 
+            sampleObj.ref[fr] -= translateSum    
+        for ft in sampleObj.tar:
+            sampleObj.tar[ft] -= translateSum    
+
+        sampleObj.ref = objectivePolar(rotateSum, centre, False, sampleObj.ref) 
+        sampleObj.tar = objectivePolar(rotateSum, centre, False, sampleObj.tar) 
+
+        # [CHANGED] 保存到 rigid-feature/ 下
+        dictToTxt(featRef[rF][0], alignedFeats + rF + ".reffeat", fit = featsO.fit, shape = shapeRef)   
+        dictToTxt(sampleObj.tar, alignedFeats + tF + ".tarfeat", fit = featsO.fit, shape = shapeTar)     
+
+        try:    featRef[tF][0] = sampleObj.ref
+        except: print("Finished fitting")
+
+    # save the tif shapes, translation and rotation information
+    dictToTxt(translateAll, src + "all.translated")     
+    dictToTxt(rotateNet, src + "all.rotated")           
+
+def getSpecShift(featureInfoPath):
+    '''
+    This function gets the maximum shape and minimum shift for the alignment
+    '''
+        
+    # get the field shape required for all specimens to fit
+    info = sorted(glob(featureInfoPath + "*feat"))
+    shapes = []
+    for i in info:
+        shapes.append(np.array(txtToDict(i, float)[1]['shape'])[:2])
+
+    # get all the translations
+    translated = dictToArray(txtToDict(featureInfoPath + "all.translated", float)[0])
+
+    # get the shift of all the info to fit the image on the positive value axis
+    shiftMi = -np.max(translated, axis = 0)
+    shiftMa = -np.min(translated, axis = 0) # NOTE negative means the target image 
+                                            # needs to be shifted towards the bottom right
+
+    # combine the shapes and translations to calculate the net shape from the origin per image
+    maxShape = np.insert(np.ceil(np.max(np.array(shapes) + np.flip(shiftMa) - np.flip(shiftMi), axis = 0)), 2, 3).astype(int)
+    return(maxShape, shiftMi)
+
+def transformSamples(samplePath, maxShape, shift, segInfo, dest, saving = False, shapeR = 1):
+    # this function takes the affine transformation information and applies it to the samples
+    # Inputs:   (smallsamplePath), downsampled sample being processed
+    #           (fullsamplePath), full scale sample being processed
+    #           (segSamples), directory of the segmented samples
+    #           (segInfo), directory of the feature information
+    #           (dest), directories to save the aligned samples
+    #           (saving), boolean whether to save new info
+    #           (shapeR), scale of the features to the image it is being applied to
+    # Outputs   (), saves an image of the tissue with the necessary padding to ensure all images are the same size and roughly aligned if saving is True
+
+    # get the name of the sample
+    sample = nameFromPath(samplePath, 3)
+
+    # Load the downsampled image
+    if samplePath.split(".")[-1] == "tif":
+        tif = True
+        field = tifi.imread(samplePath)                    
+    else:
+        tif = False
+        field = cv2.imread(samplePath)
+        # field = (np.ones(field.shape) * 255).astype(np.uint8)
+
+    refdir = segInfo + sample + ".reffeat"
+    tardir = segInfo + sample + ".tarfeat"
+    translateNetdir = segInfo + "all.translated"
+    rotateNetdir = segInfo + "all.rotated"
+
+    rotateNet = txtToDict(rotateNetdir, float)[0]
+    specInfo = {}
+
+    try: featR = txtToDict(refdir, float); specInfo['reffeat'] = featR[0]; imgShape = featR[1]['shape'][0]
+    except: pass
+
+    try: featT = txtToDict(tardir, float); specInfo['tarfeat'] = featT[0]; imgShape = featT[1]['shape'][0]
+    except: pass
+
+    # get the scale difference between the aligned image and image being transformed
+    maxShapeR = (maxShape.copy() * [shapeR, shapeR, 1]).astype(int)
+    shiftR = shift.copy() * shapeR
+
+    # load the whole specimen info
+    translateAll = txtToDict(translateNetdir, float)[0]
+    translateNet = -(shiftR + translateAll[sample] * shapeR)
+
+    # get the angle and centre of rotation used to align the samples
+    w = rotateNet[sample][0]
+    centre = rotateNet[sample][1:] * shapeR
+    dirMaker(dest)
+
+    # ---------- apply the transformations onto the images and info ----------
+
+    for sI in specInfo:
+        for f in specInfo[sI]:
+            specInfo[sI][f] = specInfo[sI][f] * shapeR - shiftR
+
+    yp, xp = translateNet.astype(int)
+    fx, fy, _ = field.shape
+    newField = np.zeros(maxShapeR).astype(np.uint8)
+    newField[xp:(xp+fx), yp:(yp+fy), :] += field
+
+    centreMod = centre - shiftR 
+
+    rot = cv2.getRotationMatrix2D(tuple(centreMod), float(w), 1)
+    warped = cv2.warpAffine(newField, rot, (maxShapeR[1], maxShapeR[0]))
+
+    if saving:
+        plotPoints(dest + sample + '_alignedAnnotatedUpdated.jpg', warped, centreMod, specInfo, si = 10)
+
+    # save the image in the correct file formate
+    if tif:
+        tifi.imwrite(dest + sample + ".tif", warped)
+    else:
+        cv2.imwrite(dest + sample + ".png", warped)
+
+    print("Done translation of " + sample)
+
+def translatePoints(feats, bestfeatalign = False):
+
+    featsMod = deepcopy(feats)
+    shiftStore = {}
+    ref = feats.ref
+    tar = feats.tar
+
+    [tarP, refP], featkeys = uniqueKeys([tar, ref])
+
+    if bestfeatalign:
+        refP = {}
+        tarP = {}
+        refP[featkeys[0]] = ref[featkeys[0]]
+        tarP[featkeys[0]] = tar[featkeys[0]]
+
+    res = minimize(objectiveCartesian, (0, 0), args=(refP, tarP), method = 'Nelder-Mead', tol = 1e-6)
+    shift = res.x
+    err = objectiveCartesian(res.x, tarP, refP)
+
+    tarM = {}
+    for t in tar.keys():
+        tarM[t] = tar[t] - shift
+
+    featsMod.tar = tarM
+
+    return(shift, featsMod, err)
+
+def rotatePoints(feats, tol = 1e-6, bestfeatalign = False, plot = False, centre = None):
+
+    featsMod = deepcopy(feats)
+    ref = feats.ref
+    tar = feats.tar
+
+    [tarP, refP], commonFeat = uniqueKeys([tar, ref])
+
+    if centre is None:
+        if bestfeatalign:
+            centre = tarP[commonFeat[0]]
+        else:
+            centre = findCentre(tarP)
+    
+    res = minimize(objectivePolar, -5.0, args=(centre, True, tarP, refP), method = 'Nelder-Mead', tol = tol) 
+    tarM = objectivePolar(res.x, centre, False, tar, refP, plot)
+    rotationStore = float(res.x)
+
+    ref, tarM = uniqueKeys([ref, tarM])[0]
+
+    errPnt = np.sum((dictToArray(ref) - dictToArray(tarM))**2, axis = 1)
+
+    MxErrPnt = []
+    ftPos = np.argsort(-errPnt)[:int(np.floor(len(errPnt)/50+1))]
+    for f in ftPos:
+        MxErrPnt.append(list(tarM.keys())[f])
+
+    err = np.mean(errPnt)
+
+    featsMod.tar = tarM
+    
+    if plot: denseMatrixViewer([dictToArray(tarM), dictToArray(refP), centre], True)
+
+    return(rotationStore, featsMod, err, centre, MxErrPnt)
+
+def objectiveCartesian(pos, *args):
+
+    ref = args[0]
+    tar = args[1]
+
+    tarA = dictToArray(tar, float)
+    refA = dictToArray(ref, float)
+
+    err = np.sum((refA + pos - tarA)**2)
+    return(err)      
+
+def objectivePolar(w, centre, *args):
+
+    minimising = args[0]
+    tar = args[1]
+    if minimising:
+        ref = args[2]
+    
+    try:
+        plotting = args[3]
+    except:
+        plotting = False
+
+    if type(w) is np.ndarray:
+        w = w[0]
+    
+    tarN = {}
+
+    tarA = dictToArray(tar, float)
+    
+    if np.sum(centre == None) == 1:
+        centre = findCentre(tarA)
+
+    tarA = (tarA).astype(float)
+    centre = (centre).astype(float)
+
+    tarNames = list(tar)
+
+    for n in range(len(tarNames)):
+
+        feat = tarNames[n]
+        featPos = tarA[n, :] - centre
+        hyp = np.sqrt(np.sum((featPos)**2))
+
+        if hyp == 0:
+            tarN[feat] = tarA[n, :]
+            continue
+
+        angle = findangle(tarA[n, :], centre)
+        anglen = angle + w*np.pi/180
+
+        opp = hyp * np.sin(anglen)
+        adj = hyp * np.cos(anglen)
+
+        newfeatPos = np.array([opp, adj]).astype(float) + centre
+        tarN[feat] = newfeatPos
+
+    if plotting: denseMatrixViewer([tarA, dictToArray(tarN), centre])
+
+    if minimising:
+
+        tarNa = dictToArray(tarN, float)
+        refa = dictToArray(ref, float)
+        err = np.sum((tarNa - refa)**2)
+        return(err)  
+
+    else:
+        return(tarN)
+
+def findCentre(pos, typeV = float):
+
+    if type(pos) == dict:
+        pos = dictToArray(pos, float)
+
+    centre = np.array([np.mean(pos[:, 0]), np.mean(pos[:, 1])]).astype(typeV)
+    return(centre)
+
+def plotPoints(dir, imgO, cen, points, si = 50):
+
+    # plot circles on annotated points
+
+    if type(imgO) is str:
+            imgO = cv2.imread(imgO)
+
+    img = imgO.copy()
+    colours = [(0, 0, 255), (0, 255, 255), (255, 0, 255), (255, 255, 255)]
+    sizes = [1, 0.8, 0.6, 0.4]
+
+    for n, pf in enumerate(points):
+
+        point = points[pf]
+
+        if type(point) is dict:
+            point = dictToArray(point)
+
+        for p in point:
+            pos = tuple(np.round(p).astype(int))
+            img = cv2.circle(img, pos, int(si * sizes[n]), tuple(colours[n]), int(si * sizes[n]/2)) 
+        
+    cen = np.round(cen).astype(int)
+    img = cv2.circle(img, tuple(cen), int(si * sizes[n] * 0.8), (255, 0, 0), int(si * sizes[n] * 0.8/2)) 
+
+    x, y, c = img.shape
+    if (img.shape[:2] > np.array([2000, 2000])).all():
+        img = cv2.resize(img, (2000, int(2000 * x/y)))
+
+    cv2.imwrite(dir, img, [cv2.IMWRITE_JPEG_QUALITY, 80])
+
+if __name__ == "__main__":
+    multiprocessing.set_start_method('spawn')
+
+   
+    dataRoot = '/Volumes/resmed202400195-pmg-uterus'         
+    cpuNo = 1                                               
+
+    align(dataRoot, cpuNo)                                  
